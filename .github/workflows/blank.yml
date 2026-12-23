@@ -1,4 +1,4 @@
-name: Build Vanilla GSI (Doze-off + Kernel 4.x)
+name: Build Vanilla GSI (Free Runner Optimized)
 
 on:
   workflow_dispatch:
@@ -18,21 +18,16 @@ on:
         required: true
         default: 'auto'
         type: string
-      use_shallow:
-        description: 'Usar --depth=1 en repo init (recomendado para no llenar disco)'
-        required: true
-        default: true
-        type: boolean
 
 permissions:
   contents: write
 
 env:
   WORK_DIR: /mnt/rom
-  SWAP_SIZE: 16G
+  SWAP_SIZE: 6G
   DEBIAN_FRONTEND: noninteractive
   USE_CCACHE: 0
-  _JAVA_OPTIONS: "-Xmx10g"
+  _JAVA_OPTIONS: "-Xmx8g"
   SOONG_ALLOW_MISSING_DEPENDENCIES: true
 
 jobs:
@@ -42,33 +37,21 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: 1. Liberar disco al máximo y configurar Swap (16 GB)
+      - name: 1. Liberar máximo espacio posible en disco
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: 2. Crear espacio de trabajo y Swap mínimo (6 GB)
         shell: bash
         run: |
           set -euo pipefail
-          echo "=== Espacio inicial ==="
-          df -h
-
-          sudo swapoff -a || true
-          sudo rm -f /mnt/swapfile
-
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /usr/local/lib/android \
-            /opt/ghc \
-            /opt/hostedtoolcache \
-            /usr/share/swift \
-            /usr/local/.ghcup \
-            /usr/lib/jvm \
-            /root/.npm \
-            /root/.cache \
-            "$HOME/.cache" \
-            /tmp/* || true
-
-          sudo apt-get clean || true
-          sudo rm -rf /var/lib/apt/lists/* || true
-          sudo docker system prune -af --volumes || true
-
           sudo mkdir -p "${WORK_DIR}"
           sudo chown -R "$USER:$USER" "${WORK_DIR}"
 
@@ -77,23 +60,22 @@ jobs:
           sudo mkswap /mnt/swapfile
           sudo swapon /mnt/swapfile
 
-          echo "=== Espacio y memoria tras limpieza ==="
+          echo "=== Espacio libre REAL tras limpieza ==="
           df -h
           free -h
 
-      - name: 2. Instalar dependencias de compilación y repo
+      - name: 3. Instalar dependencias mínimas de compilación
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update -y
           sudo apt-get install -y --no-install-recommends \
             bc bison build-essential curl flex g++-multilib gcc-multilib \
-            git git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev \
+            git git-lfs gnupg gperf lib32ncurses-dev lib32readline-dev \
             lib32z1-dev libelf-dev liblz4-tool libncurses-dev libncurses5 \
             libncurses5-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils \
-            lzop pngcrush rsync schedtool squashfs-tools xsltproc zip \
-            zlib1g-dev python3 python3-mako python-is-python3 xz-utils \
-            ca-certificates coreutils
+            lzop rsync schedtool squashfs-tools xsltproc zip zlib1g-dev \
+            python3 python3-mako python-is-python3 xz-utils ca-certificates
 
           sudo apt-get clean
           sudo rm -rf /var/lib/apt/lists/*
@@ -109,48 +91,47 @@ jobs:
           git config --global color.ui false
           git config --global core.longpaths true
 
-      - name: 3. Sincronizar Project Infinity X + Doze-off local_manifests
+      - name: 4. Sincronizar Project Infinity X + Doze-off (Shallow & Mínimo)
         shell: bash
         run: |
           set -euo pipefail
           cd "${WORK_DIR}"
           ROM_BRANCH="${{ inputs.rom_branch }}"
           MANIFEST_BRANCH="${{ inputs.manifest_branch }}"
+          SYNC_LOG="/tmp/sync.log"
+          : > "${SYNC_LOG}"
 
-          DEPTH_FLAG=""
-          if [ "${{ inputs.use_shallow }}" = "true" ]; then
-            DEPTH_FLAG="--depth=1"
-          fi
-
-          echo "=== 1. Inicializando manifiesto base Project Infinity X (${ROM_BRANCH}) ==="
+          echo "=== 1. Inicializando manifiesto base Project Infinity X (${ROM_BRANCH}) ===" | tee -a "${SYNC_LOG}"
           repo init --no-repo-verify --git-lfs \
             -u https://github.com/ProjectInfinity-X/manifest.git \
             -b "${ROM_BRANCH}" \
-            -g default,-mips,-darwin,-notdefault \
-            ${DEPTH_FLAG}
+            -g default,-mips,-darwin,-notdefault,-x86,-cts,-vts,-docs \
+            --depth=1 2>&1 | tee -a "${SYNC_LOG}"
 
-          echo "=== 2. Clonando Doze-off/manifest (${MANIFEST_BRANCH}) ==="
+          echo "=== 2. Clonando Doze-off/manifest (${MANIFEST_BRANCH}) ===" | tee -a "${SYNC_LOG}"
           rm -rf .repo/local_manifests /tmp/doze-manifest
           mkdir -p .repo/local_manifests
 
-          if ! git clone --depth=1 --branch "${MANIFEST_BRANCH}" https://github.com/Doze-off/manifest.git /tmp/doze-manifest; then
-            echo "::warning::No se pudo clonar como branch/tag exacto, intentando clonar repo y hacer checkout..."
-            git clone https://github.com/Doze-off/manifest.git /tmp/doze-manifest
-            git -C /tmp/doze-manifest checkout "${MANIFEST_BRANCH}"
+          if ! git clone --depth=1 --branch "${MANIFEST_BRANCH}" https://github.com/Doze-off/manifest.git /tmp/doze-manifest 2>&1 | tee -a "${SYNC_LOG}"; then
+            git clone https://github.com/Doze-off/manifest.git /tmp/doze-manifest 2>&1 | tee -a "${SYNC_LOG}"
+            git -C /tmp/doze-manifest checkout "${MANIFEST_BRANCH}" 2>&1 | tee -a "${SYNC_LOG}"
           fi
 
-          # Copiar solo archivos .xml válidos excluyendo default.xml
-          find /tmp/doze-manifest -maxdepth 2 -type f -name "*.xml" ! -name "default.xml" -exec cp -f {} .repo/local_manifests/ \;
+          # Copiar los XML de Doze-off
+          cp -rf /tmp/doze-manifest/*.xml .repo/local_manifests/ 2>/dev/null || true
+          find /tmp/doze-manifest -maxdepth 2 -type f -name "*.xml" -exec cp -f {} .repo/local_manifests/ \;
           rm -rf /tmp/doze-manifest
 
-          echo "=== Archivos en .repo/local_manifests ==="
-          ls -la .repo/local_manifests/
+          echo "=== Archivos en .repo/local_manifests ===" | tee -a "${SYNC_LOG}"
+          ls -la .repo/local_manifests/ | tee -a "${SYNC_LOG}"
 
-          echo "=== 3. Ejecutando repo sync (con reintento automático) ==="
-          repo sync -c -j"$(nproc --all)" --force-sync --no-clone-bundle --no-tags --optimized-fetch --prune || \
-          repo sync -c -j4 --force-sync --no-clone-bundle --no-tags --fail-fast
+          echo "=== 3. Ejecutando repo sync ===" | tee -a "${SYNC_LOG}"
+          if ! repo sync -c -j"$(nproc --all)" --force-sync --no-clone-bundle --no-tags --optimized-fetch --prune 2>&1 | tee -a "${SYNC_LOG}"; then
+            echo "::warning::Reintentando repo sync con -j2 para ahorrar espacio/conexiones..."
+            repo sync -c -j2 --force-sync --no-clone-bundle --no-tags --fail-fast 2>&1 | tee -a "${SYNC_LOG}"
+          fi
 
-      - name: 4. Clonar y aplicar Doze-off/patches (Kernel 4.x)
+      - name: 5. Clonar y aplicar Doze-off/patches (Kernel 4.x)
         shell: bash
         run: |
           set -euo pipefail
@@ -162,42 +143,36 @@ jobs:
           : > "${PATCH_LOG}"
 
           if [ -f patches/apply-patches.sh ]; then
-            echo "=== Ejecutando patches/apply-patches.sh ==="
+            echo "=== Ejecutando patches/apply-patches.sh ===" | tee -a "${PATCH_LOG}"
             bash patches/apply-patches.sh . 2>&1 | tee -a "${PATCH_LOG}" || \
-              echo "::warning::apply-patches.sh terminó con advertencias o algún parche ya estaba aplicado."
+              echo "::warning::apply-patches.sh terminó con advertencias."
           else
-            echo "=== Aplicando archivos .patch manualmente ==="
             while IFS= read -r pdir; do
               target="${pdir#patches/}"
               if [ -d "${target}" ]; then
                 echo "--- Repo: ${target} ---" | tee -a "${PATCH_LOG}"
                 for patch_file in "${WORK_DIR}/${pdir}"/*.patch; do
                   [ -f "${patch_file}" ] || continue
-                  echo " -> $(basename "${patch_file}")" | tee -a "${PATCH_LOG}"
                   if ! git -C "${target}" am --3way --ignore-whitespace "${patch_file}" 2>&1 | tee -a "${PATCH_LOG}"; then
                     git -C "${target}" am --abort || true
-                    if git -C "${target}" apply --check "${patch_file}" 2>/dev/null; then
-                      git -C "${target}" apply "${patch_file}" 2>&1 | tee -a "${PATCH_LOG}"
-                    else
-                      echo "::warning::Parche omitido (conflicto o ya aplicado): $(basename "${patch_file}")"
-                    fi
+                    git -C "${target}" apply "${patch_file}" 2>&1 | tee -a "${PATCH_LOG}" || true
                   fi
                 done
-              else
-                echo "::warning::Directorio destino no encontrado: ${target}"
               fi
             done < <(find patches -type f -name "*.patch" -printf "%h\n" | sort -u)
           fi
 
-      - name: 5. Eliminar .repo y parches temporales
+      - name: 6. Borrar .repo, parches y prebuilts de host no usados
         shell: bash
         run: |
           set -euo pipefail
           rm -rf "${WORK_DIR}/.repo" "${WORK_DIR}/patches"
+          # Eliminar prebuilts de clang antiguos o de arquitecturas que no se usan en ARM64
+          rm -rf "${WORK_DIR}/prebuilts/clang/host/linux-x86/clang-r510928" 2>/dev/null || true
           echo "=== Espacio libre antes de compilar ==="
           df -h "${WORK_DIR}"
 
-      - name: 6. Compilar systemimage (Vanilla ARM64 A/B)
+      - name: 7. Compilar systemimage (Vanilla ARM64 A/B)
         shell: bash
         run: |
           set -euo pipefail
@@ -221,13 +196,12 @@ jobs:
           set -u
 
           BUILD_LOG="/tmp/build.log"
-          set -o pipefail
           if ! make systemimage -j"$(nproc --all)" 2>&1 | tee "${BUILD_LOG}"; then
-            echo "::warning::Compilación paralela falló (posible OOM). Reintentando con -j2..."
+            echo "::warning::Reintentando compilación con -j2..."
             make systemimage -j2 2>&1 | tee -a "${BUILD_LOG}"
           fi
 
-      - name: 7. Comprimir system.img y generar SHA256
+      - name: 8. Comprimir system.img y generar SHA256
         id: pack
         shell: bash
         run: |
@@ -242,8 +216,6 @@ jobs:
           OUT_FILE="${WORK_DIR}/${OUT_NAME}"
           SHA_FILE="${OUT_FILE}.sha256"
 
-          echo "Imagen encontrada: ${IMG_PATH}"
-          ls -lh "${IMG_PATH}"
           xz -T0 -6 --memlimit-compress=4GiB -c "${IMG_PATH}" > "${OUT_FILE}"
           sha256sum "${OUT_FILE}" > "${SHA_FILE}"
 
@@ -252,7 +224,7 @@ jobs:
           echo "sha_file=${SHA_FILE}" >> "$GITHUB_OUTPUT"
           echo "out_name=${OUT_NAME}" >> "$GITHUB_OUTPUT"
 
-      - name: 8. Publicar en GitHub Releases
+      - name: 9. Publicar en GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: "gsi-vanilla-${{ inputs.manifest_branch }}-${{ github.run_number }}"
@@ -262,20 +234,19 @@ jobs:
             - **ROM base:** `ProjectInfinity-X/manifest` (`${{ inputs.rom_branch }}`)
             - **Local manifest:** `Doze-off/manifest` (`${{ inputs.manifest_branch }}`)
             - **Parches:** `Doze-off/patches`
-            - **Archivo:** `${{ steps.pack.outputs.out_name }}`
-            - **Checksum:** incluido en `.sha256`
           files: |
             ${{ steps.pack.outputs.out_file }}
             ${{ steps.pack.outputs.sha_file }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: 9. Subir logs de diagnóstico si ocurre algún fallo
+      - name: 10. Subir logs completos si ocurre algún fallo
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: gsi-build-logs-${{ github.run_number }}
           path: |
+            /tmp/sync.log
             /tmp/patches.log
             /tmp/build.log
           if-no-files-found: ignore
