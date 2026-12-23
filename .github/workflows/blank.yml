@@ -178,6 +178,13 @@ jobs:
           source build/envsetup.sh
           set -u
 
+          # Anular el ccache de 40 GB que activa vendor/infinity/vendorsetup.sh
+          export USE_CCACHE=0
+          unset CCACHE_EXEC
+          unset CCACHE_DIR
+          ccache -C -z 2>/dev/null || true
+          rm -rf "$HOME/.ccache"
+
           INPUT_TARGET="${{ inputs.lunch_target }}"
           if [ "${INPUT_TARGET}" = "auto" ]; then
             DETECTED="$(lunch </dev/null 2>&1 | grep -oE '[a-zA-Z0-9_]*treble_arm64_bvN(-[a-zA-Z0-9_]+)?-userdebug' | head -n1 || true)"
