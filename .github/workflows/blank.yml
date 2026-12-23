@@ -176,7 +176,7 @@ jobs:
 
           echo "=== Corrigiendo bloqueo infinito de /dev/urandom en vendor/infinity/build/envsetup.sh ==="
           if [ -f vendor/infinity/build/envsetup.sh ]; then
-            sed -i 's|cat /dev/urandom | tr -dc a-z0-9 | fold -w 4 | head -n 1|openssl rand -hex 2|g' vendor/infinity/build/envsetup.sh
+            sed -i 's#cat /dev/urandom | tr -dc a-z0-9 | fold -w 4 | head -n 1#openssl rand -hex 2#g' vendor/infinity/build/envsetup.sh
           fi
 
           echo "=== Cargando build/envsetup.sh ==="
