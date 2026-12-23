@@ -3,6 +3,11 @@ name: Build Vanilla GSI (Doze-off + Kernel 4.x)
 on:
   workflow_dispatch:
     inputs:
+      rom_branch:
+        description: 'Rama base de ProjectInfinity-X/manifest'
+        required: true
+        default: '15'
+        type: string
       manifest_branch:
         description: 'Tag o rama de Doze-off/manifest'
         required: true
@@ -13,6 +18,11 @@ on:
         required: true
         default: 'auto'
         type: string
+      use_shallow:
+        description: 'Usar --depth=1 en repo init (recomendado para no llenar disco)'
+        required: true
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -21,6 +31,9 @@ env:
   WORK_DIR: /mnt/rom
   SWAP_SIZE: 16G
   DEBIAN_FRONTEND: noninteractive
+  USE_CCACHE: 0
+  _JAVA_OPTIONS: "-Xmx10g"
+  SOONG_ALLOW_MISSING_DEPENDENCIES: true
 
 jobs:
   build:
@@ -29,7 +42,7 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: 1. Liberar disco y configurar Swap (16 GB)
+      - name: 1. Liberar disco al máximo y configurar Swap (16 GB)
         shell: bash
         run: |
           set -euo pipefail
@@ -45,8 +58,15 @@ jobs:
             /opt/ghc \
             /opt/hostedtoolcache \
             /usr/share/swift \
-            /usr/local/.ghcup || true
+            /usr/local/.ghcup \
+            /usr/lib/jvm \
+            /root/.npm \
+            /root/.cache \
+            "$HOME/.cache" \
+            /tmp/* || true
 
+          sudo apt-get clean || true
+          sudo rm -rf /var/lib/apt/lists/* || true
           sudo docker system prune -af --volumes || true
 
           sudo mkdir -p "${WORK_DIR}"
@@ -67,12 +87,16 @@ jobs:
           set -euo pipefail
           sudo apt-get update -y
           sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+            bc bison build-essential curl flex g++-multilib gcc-multilib \
             git git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev \
             lib32z1-dev libelf-dev liblz4-tool libncurses-dev libncurses5 \
             libncurses5-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils \
             lzop pngcrush rsync schedtool squashfs-tools xsltproc zip \
-            zlib1g-dev python3 python3-mako python-is-python3 xz-utils ca-certificates
+            zlib1g-dev python3 python3-mako python-is-python3 xz-utils \
+            ca-certificates coreutils
+
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
 
           git lfs install
           mkdir -p "$HOME/bin"
@@ -83,51 +107,81 @@ jobs:
           git config --global user.name "Nexun"
           git config --global user.email "nexun@users.noreply.github.com"
           git config --global color.ui false
+          git config --global core.longpaths true
 
-      - name: 3. Sincronizar manifiesto Doze-off (Shallow)
+      - name: 3. Sincronizar Project Infinity X + Doze-off local_manifests
         shell: bash
         run: |
           set -euo pipefail
           cd "${WORK_DIR}"
-          BRANCH="${{ inputs.manifest_branch }}"
+          ROM_BRANCH="${{ inputs.rom_branch }}"
+          MANIFEST_BRANCH="${{ inputs.manifest_branch }}"
 
-          if git ls-remote --tags https://github.com/Doze-off/manifest.git "refs/tags/${BRANCH}" | grep -q "${BRANCH}"; then
-            REF="refs/tags/${BRANCH}"
-          else
-            REF="${BRANCH}"
+          DEPTH_FLAG=""
+          if [ "${{ inputs.use_shallow }}" = "true" ]; then
+            DEPTH_FLAG="--depth=1"
           fi
 
-          echo "=== Inicializando manifiesto en: ${REF} ==="
-          repo init -u https://github.com/Doze-off/manifest.git -b "${REF}" --depth=1 --git-lfs
-          repo sync -c -j"$(nproc --all)" --force-sync --no-clone-bundle --no-tags --optimized-fetch --prune
+          echo "=== 1. Inicializando manifiesto base Project Infinity X (${ROM_BRANCH}) ==="
+          repo init --no-repo-verify --git-lfs \
+            -u https://github.com/ProjectInfinity-X/manifest.git \
+            -b "${ROM_BRANCH}" \
+            -g default,-mips,-darwin,-notdefault \
+            ${DEPTH_FLAG}
+
+          echo "=== 2. Clonando Doze-off/manifest (${MANIFEST_BRANCH}) ==="
+          rm -rf .repo/local_manifests /tmp/doze-manifest
+          mkdir -p .repo/local_manifests
+
+          if ! git clone --depth=1 --branch "${MANIFEST_BRANCH}" https://github.com/Doze-off/manifest.git /tmp/doze-manifest; then
+            echo "::warning::No se pudo clonar como branch/tag exacto, intentando clonar repo y hacer checkout..."
+            git clone https://github.com/Doze-off/manifest.git /tmp/doze-manifest
+            git -C /tmp/doze-manifest checkout "${MANIFEST_BRANCH}"
+          fi
+
+          # Copiar solo archivos .xml válidos excluyendo default.xml
+          find /tmp/doze-manifest -maxdepth 2 -type f -name "*.xml" ! -name "default.xml" -exec cp -f {} .repo/local_manifests/ \;
+          rm -rf /tmp/doze-manifest
+
+          echo "=== Archivos en .repo/local_manifests ==="
+          ls -la .repo/local_manifests/
+
+          echo "=== 3. Ejecutando repo sync (con reintento automático) ==="
+          repo sync -c -j"$(nproc --all)" --force-sync --no-clone-bundle --no-tags --optimized-fetch --prune || \
+          repo sync -c -j4 --force-sync --no-clone-bundle --no-tags --fail-fast
 
       - name: 4. Clonar y aplicar Doze-off/patches (Kernel 4.x)
         shell: bash
         run: |
           set -euo pipefail
           cd "${WORK_DIR}"
+          rm -rf patches
           git clone --depth=1 https://github.com/Doze-off/patches.git patches
+
+          PATCH_LOG="/tmp/patches.log"
+          : > "${PATCH_LOG}"
 
           if [ -f patches/apply-patches.sh ]; then
             echo "=== Ejecutando patches/apply-patches.sh ==="
-            bash patches/apply-patches.sh . || echo "::warning::apply-patches.sh terminó con advertencias o algún parche ya estaba aplicado."
+            bash patches/apply-patches.sh . 2>&1 | tee -a "${PATCH_LOG}" || \
+              echo "::warning::apply-patches.sh terminó con advertencias o algún parche ya estaba aplicado."
           else
             echo "=== Aplicando archivos .patch manualmente ==="
             while IFS= read -r pdir; do
               target="${pdir#patches/}"
               if [ -d "${target}" ]; then
-                echo "--- Repo: ${target} ---"
+                echo "--- Repo: ${target} ---" | tee -a "${PATCH_LOG}"
                 for patch_file in "${WORK_DIR}/${pdir}"/*.patch; do
                   [ -f "${patch_file}" ] || continue
-                  echo " -> $(basename "${patch_file}")"
-                  git -C "${target}" am --3way --ignore-whitespace "${patch_file}" || {
+                  echo " -> $(basename "${patch_file}")" | tee -a "${PATCH_LOG}"
+                  if ! git -C "${target}" am --3way --ignore-whitespace "${patch_file}" 2>&1 | tee -a "${PATCH_LOG}"; then
                     git -C "${target}" am --abort || true
                     if git -C "${target}" apply --check "${patch_file}" 2>/dev/null; then
-                      git -C "${target}" apply "${patch_file}"
+                      git -C "${target}" apply "${patch_file}" 2>&1 | tee -a "${PATCH_LOG}"
                     else
                       echo "::warning::Parche omitido (conflicto o ya aplicado): $(basename "${patch_file}")"
                     fi
-                  }
+                  fi
                 done
               else
                 echo "::warning::Directorio destino no encontrado: ${target}"
@@ -166,9 +220,14 @@ jobs:
           lunch "${TARGET}"
           set -u
 
-          make systemimage -j"$(nproc --all)"
+          BUILD_LOG="/tmp/build.log"
+          set -o pipefail
+          if ! make systemimage -j"$(nproc --all)" 2>&1 | tee "${BUILD_LOG}"; then
+            echo "::warning::Compilación paralela falló (posible OOM). Reintentando con -j2..."
+            make systemimage -j2 2>&1 | tee -a "${BUILD_LOG}"
+          fi
 
-      - name: 7. Comprimir system.img
+      - name: 7. Comprimir system.img y generar SHA256
         id: pack
         shell: bash
         run: |
@@ -181,13 +240,16 @@ jobs:
 
           OUT_NAME="GSI-A21s-Vanilla-k4x-${{ inputs.manifest_branch }}.img.xz"
           OUT_FILE="${WORK_DIR}/${OUT_NAME}"
+          SHA_FILE="${OUT_FILE}.sha256"
 
           echo "Imagen encontrada: ${IMG_PATH}"
           ls -lh "${IMG_PATH}"
           xz -T0 -6 --memlimit-compress=4GiB -c "${IMG_PATH}" > "${OUT_FILE}"
-          ls -lh "${OUT_FILE}"
+          sha256sum "${OUT_FILE}" > "${SHA_FILE}"
 
+          ls -lh "${OUT_FILE}" "${SHA_FILE}"
           echo "out_file=${OUT_FILE}" >> "$GITHUB_OUTPUT"
+          echo "sha_file=${SHA_FILE}" >> "$GITHUB_OUTPUT"
           echo "out_name=${OUT_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: 8. Publicar en GitHub Releases
@@ -197,9 +259,23 @@ jobs:
           name: "GSI Vanilla Kernel 4.x (${{ inputs.manifest_branch }} #${{ github.run_number }})"
           body: |
             Compilación automática de GSI **Vanilla ARM64 A/B** para Galaxy A21s (`a21s` / Exynos 850).
-            - **Manifiesto:** `Doze-off/manifest` (`${{ inputs.manifest_branch }}`)
+            - **ROM base:** `ProjectInfinity-X/manifest` (`${{ inputs.rom_branch }}`)
+            - **Local manifest:** `Doze-off/manifest` (`${{ inputs.manifest_branch }}`)
             - **Parches:** `Doze-off/patches`
             - **Archivo:** `${{ steps.pack.outputs.out_name }}`
-          files: "${{ steps.pack.outputs.out_file }}"
+            - **Checksum:** incluido en `.sha256`
+          files: |
+            ${{ steps.pack.outputs.out_file }}
+            ${{ steps.pack.outputs.sha_file }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 9. Subir logs de diagnóstico si ocurre algún fallo
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gsi-build-logs-${{ github.run_number }}
+          path: |
+            /tmp/patches.log
+            /tmp/build.log
+          if-no-files-found: ignore
