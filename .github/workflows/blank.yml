@@ -174,9 +174,15 @@ jobs:
           set -euo pipefail
           cd "${WORK_DIR}"
 
-          echo "=== Cargando build/envsetup.sh ==="
-          set +u
-          source build/envsetup.sh
+          echo "=== Verificando final de vendor/infinity/vendorsetup.sh ==="
+          tail -n 30 vendor/infinity/vendorsetup.sh 2>/dev/null || true
+
+          echo "=== Cargando build/envsetup.sh (con traza) ==="
+          export USE_CCACHE=0
+          set +eu
+          set -x
+          source build/envsetup.sh </dev/null
+          set +x
           set -u
 
           # Anular el ccache de 40 GB que activa vendor/infinity/vendorsetup.sh
