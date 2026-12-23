@@ -1,151 +1,250 @@
-name: Build Project Infinity X GSI (ARM64 A/B Vanilla)
+name: Build Vanilla GSI (Doze-off + Kernel 4.x)
 
 on:
   workflow_dispatch:
     inputs:
-      use_ccache:
-        description: "Usar ccache (consume más disco)"
-        required: false
-        default: "0"
-        type: choice
-        options:
-          - "0"
-          - "1"
+      rom_branch:
+        description: 'Rama base de ProjectInfinity-X/manifest'
+        required: true
+        default: '15'
+        type: string
+      manifest_branch:
+        description: 'Tag o rama de Doze-off/manifest'
+        required: true
+        default: '2025-07-12'
+        type: string
+      lunch_target:
+        description: 'Target de lunch (auto = detecta Vanilla ARM64 A/B)'
+        required: true
+        default: 'auto'
+        type: string
+
+permissions:
+  contents: write
 
 env:
-  MANIFEST_REPO: "https://github.com/Doze-off/manifest.git"
-  MANIFEST_TAG: "2025-07-12"
-  PATCHES_REPO: "https://github.com/Doze-off/patches.git"
-  LUNCH_TARGET: "infinity_treble_arm64_bvN-ap4a-userdebug" # Ajusta si tu target exacto varía
+  WORK_DIR: /mnt/rom
+  SWAP_SIZE: 6G
+  DEBIAN_FRONTEND: noninteractive
+  USE_CCACHE: "0"
+  _JAVA_OPTIONS: "-Xmx8g"
+  SOONG_ALLOW_MISSING_DEPENDENCIES: "true"
 
 jobs:
   build:
+    name: Build GSI Vanilla ARM64 A/B
     runs-on: ubuntu-22.04
     timeout-minutes: 360
 
     steps:
-      - name: Maximize Build Space
-        run: |
-          echo "=== Espacio inicial ==="
-          df -h
-          sudo rm -rf /usr/share/dotnet
-          sudo rm -rf /usr/local/lib/android
-          sudo rm -rf /opt/ghc
-          sudo rm -rf /opt/hostedtoolcache/CodeQL
-          sudo rm -rf /usr/local/share/boost
-          sudo rm -rf /usr/local/graalvm
-          sudo rm -rf /usr/share/swift
-          sudo docker image prune --all --force || true
-          sudo apt-get clean
-          echo "=== Espacio después de limpiar ==="
-          df -h
+      - name: 1. Liberar máximo espacio posible en disco
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
 
-      - name: Configure Swap (16GB)
+      - name: 2. Crear espacio de trabajo y Swap mínimo (6 GB)
+        shell: bash
         run: |
-          sudo swapoff -a || true
-          sudo rm -f /swapfile || true
-          sudo fallocate -l 16G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          set -euo pipefail
+          sudo mkdir -p "${WORK_DIR}"
+          sudo chown -R "$USER:$USER" "${WORK_DIR}"
+
+          sudo fallocate -l "${SWAP_SIZE}" /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+
+          echo "=== Espacio libre REAL tras limpieza ==="
+          df -h
           free -h
 
-      - name: Install Build Dependencies & Official Repo Tool
+      - name: 3. Instalar dependencias (incluye ccache) y repo oficial
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
             bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
-            git git-lfs gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev \
-            lib32z1-dev libelf-dev liblz4-tool libncurses5 libncurses5-dev \
-            libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync \
-            schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 \
-            aria2 xz-utils
+            git git-lfs gnupg gperf lib32ncurses-dev lib32readline-dev \
+            lib32z1-dev libelf-dev liblz4-tool libncurses-dev libncurses5 \
+            libncurses5-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils \
+            lzop rsync schedtool squashfs-tools xsltproc zip zlib1g-dev \
+            python3 python3-mako python-is-python3 xz-utils ca-certificates
+
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+
+          git lfs install
           mkdir -p "$HOME/.local/bin"
           curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/.local/bin/repo"
           chmod a+x "$HOME/.local/bin/repo"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Configure Git & Workspace
-        run: |
           git config --global user.name "Nexun"
           git config --global user.email "nexun@users.noreply.github.com"
           git config --global color.ui false
-          git lfs install
-          mkdir -p "$HOME/infinity"
+          git config --global core.longpaths true
 
-      - name: Sync Source Tree (Shallow)
-        working-directory: /home/runner/infinity
+      - name: 4. Sincronizar Project Infinity X + Doze-off manifest (fix snippets)
+        shell: bash
         run: |
-          repo init -u "$MANIFEST_REPO" -b "$MANIFEST_TAG" --depth=1 --no-clone-bundle
-          repo sync -c -j$(nproc --all) --force-sync --no-clone-bundle --no-tags --optimized-fetch --prune
-          echo "=== Limpiando caché innecesaria de .repo ==="
-          rm -rf .repo/project-objects
-          df -h
+          set -euo pipefail
+          cd "${WORK_DIR}"
+          ROM_BRANCH="${{ inputs.rom_branch }}"
+          MANIFEST_BRANCH="${{ inputs.manifest_branch }}"
+          SYNC_LOG="/tmp/sync.log"
+          : > "${SYNC_LOG}"
 
-      - name: Clone & Apply Doze-off Patches
-        working-directory: /home/runner/infinity
-        run: |
-          rm -rf patches
-          git clone --depth=1 "$PATCHES_REPO" patches
-          if [ -f patches/apply-patches.sh ]; then
-            chmod +x patches/apply-patches.sh
-            bash patches/apply-patches.sh . 2>&1 | tee "$HOME/patch-report.log" || true
-          else
-            echo "No se encontró patches/apply-patches.sh" | tee "$HOME/patch-report.log"
+          echo "=== 1. Inicializando manifiesto base Project Infinity X (${ROM_BRANCH}) ===" | tee -a "${SYNC_LOG}"
+          repo init --no-repo-verify \
+            -u https://github.com/ProjectInfinity-X/manifest.git \
+            -b "${ROM_BRANCH}" \
+            -g default,-mips,-darwin,-notdefault,-x86,-cts,-vts,-docs \
+            --depth=1 2>&1 | tee -a "${SYNC_LOG}"
+
+          echo "=== 2. Clonando Doze-off/manifest (${MANIFEST_BRANCH}) ===" | tee -a "${SYNC_LOG}"
+          rm -rf .repo/local_manifests /tmp/doze-manifest
+          if ! git clone --depth=1 --branch "${MANIFEST_BRANCH}" https://github.com/Doze-off/manifest.git /tmp/doze-manifest 2>&1 | tee -a "${SYNC_LOG}"; then
+            git clone https://github.com/Doze-off/manifest.git /tmp/doze-manifest 2>&1 | tee -a "${SYNC_LOG}"
+            git -C /tmp/doze-manifest checkout "${MANIFEST_BRANCH}" 2>&1 | tee -a "${SYNC_LOG}"
           fi
-          grep -E "FALHA|FAIL|ERROR|error:" "$HOME/patch-report.log" > "$HOME/patch-failures.log" || true
-          echo "=== Resumen de parches fallidos ==="
-          cat "$HOME/patch-failures.log" || echo "Ninguno"
 
-      - name: Upload Patch Logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: patch-logs
-          path: |
-            /home/runner/patch-report.log
-            /home/runner/patch-failures.log
-          if-no-files-found: ignore
+          if [ -f /tmp/doze-manifest/default.xml ]; then
+            cp -f /tmp/doze-manifest/default.xml .repo/manifests/default.xml
+          fi
+          if [ -d /tmp/doze-manifest/snippets ]; then
+            mkdir -p .repo/manifests/snippets
+            cp -rf /tmp/doze-manifest/snippets/* .repo/manifests/snippets/
+          fi
+          rm -rf /tmp/doze-manifest
 
-      - name: Build GSI
-        working-directory: /home/runner/infinity
-        env:
-          USE_CCACHE: ${{ github.event.inputs.use_ccache || '0' }}
-          ALLOW_MISSING_DEPENDENCIES: "true"
+          echo "=== Verificando .repo/manifests/ y snippets/ ===" | tee -a "${SYNC_LOG}"
+          ls -la .repo/manifests/ | tee -a "${SYNC_LOG}"
+          ls -la .repo/manifests/snippets/ 2>/dev/null | tee -a "${SYNC_LOG}" || true
+
+          echo "=== 3. Ejecutando repo sync ===" | tee -a "${SYNC_LOG}"
+          if ! repo sync -c -j"$(nproc --all)" --force-sync --no-clone-bundle --no-tags --optimized-fetch --prune 2>&1 | tee -a "${SYNC_LOG}"; then
+            echo "::warning::Reintentando repo sync con -j2..."
+            repo sync -c -j2 --force-sync --no-clone-bundle --no-tags --fail-fast 2>&1 | tee -a "${SYNC_LOG}"
+          fi
+
+      - name: 5. Clonar y aplicar Doze-off/patches (Kernel 4.x)
+        shell: bash
         run: |
-          set -o pipefail
-          source build/envsetup.sh
-          lunch "$LUNCH_TARGET"
-          df -h
-          mka systemimage -j$(nproc --all) 2>&1 | tee "$HOME/build.log"
+          set -euo pipefail
+          cd "${WORK_DIR}"
+          rm -rf patches
+          git clone --depth=1 https://github.com/Doze-off/patches.git patches
 
-      - name: Upload Build Log on Failure
+          PATCH_LOG="/tmp/patches.log"
+          PATCH_FAILS="/tmp/patch-failures.log"
+          : > "${PATCH_LOG}"
+          : > "${PATCH_FAILS}"
+
+          if [ -f patches/apply-patches.sh ]; then
+            echo "=== Ejecutando patches/apply-patches.sh ===" | tee -a "${PATCH_LOG}"
+            chmod +x patches/apply-patches.sh
+            bash patches/apply-patches.sh . 2>&1 | tee -a "${PATCH_LOG}" || true
+          else
+            echo "=== apply-patches.sh no encontrado ===" | tee -a "${PATCH_LOG}"
+          fi
+
+          grep -E "FALHA|FAIL|ERROR|error:" "${PATCH_LOG}" > "${PATCH_FAILS}" || true
+          echo "=== Resumen de parches que no aplicaron ==="
+          cat "${PATCH_FAILS}" || echo "Ninguno"
+
+      - name: 6. Borrar .repo, parches y prebuilts antiguos para liberar espacio
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "${WORK_DIR}/.repo" "${WORK_DIR}/patches"
+          rm -rf "${WORK_DIR}/prebuilts/clang/host/linux-x86/clang-r510928" 2>/dev/null || true
+          echo "=== Espacio libre antes de compilar ==="
+          df -h "${WORK_DIR}"
+
+      - name: 7. Compilar systemimage (Vanilla ARM64 A/B)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${WORK_DIR}"
+
+          set +u
+          source build/envsetup.sh
+          set -u
+
+          INPUT_TARGET="${{ inputs.lunch_target }}"
+          if [ "${INPUT_TARGET}" = "auto" ]; then
+            DETECTED="$(lunch </dev/null 2>&1 | grep -oE '[a-zA-Z0-9_]*treble_arm64_bvN(-[a-zA-Z0-9_]+)?-userdebug' | head -n1 || true)"
+            TARGET="${DETECTED:-treble_arm64_bvN-userdebug}"
+          else
+            TARGET="${INPUT_TARGET}"
+          fi
+
+          echo "=== Compilando target: ${TARGET} ==="
+          set +u
+          lunch "${TARGET}"
+          set -u
+
+          BUILD_LOG="/tmp/build.log"
+          if ! make systemimage -j"$(nproc --all)" 2>&1 | tee "${BUILD_LOG}"; then
+            echo "::warning::Compilación paralela falló (posible OOM). Reintentando con -j2..."
+            make systemimage -j2 2>&1 | tee -a "${BUILD_LOG}"
+          fi
+
+      - name: 8. Comprimir system.img y generar SHA256
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMG_PATH="$(find "${WORK_DIR}/out/target/product" -maxdepth 2 -type f -name "system.img" | head -n1 || true)"
+          if [ -z "${IMG_PATH}" ]; then
+            echo "::error::No se encontró system.img en out/target/product/"
+            exit 1
+          fi
+
+          OUT_NAME="GSI-A21s-Vanilla-k4x-${{ inputs.manifest_branch }}.img.xz"
+          OUT_FILE="${WORK_DIR}/${OUT_NAME}"
+          SHA_FILE="${OUT_FILE}.sha256"
+
+          xz -T0 -6 --memlimit-compress=4GiB -c "${IMG_PATH}" > "${OUT_FILE}"
+          sha256sum "${OUT_FILE}" > "${SHA_FILE}"
+
+          ls -lh "${OUT_FILE}" "${SHA_FILE}"
+          echo "out_file=${OUT_FILE}" >> "$GITHUB_OUTPUT"
+          echo "sha_file=${SHA_FILE}" >> "$GITHUB_OUTPUT"
+          echo "out_name=${OUT_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: 9. Publicar en GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "gsi-vanilla-${{ inputs.manifest_branch }}-${{ github.run_number }}"
+          name: "GSI Vanilla Kernel 4.x (${{ inputs.manifest_branch }} #${{ github.run_number }})"
+          body: |
+            Compilación automática de GSI **Vanilla ARM64 A/B** para Galaxy A21s (`a21s` / Exynos 850).
+            - **ROM base:** `ProjectInfinity-X/manifest` (`${{ inputs.rom_branch }}`)
+            - **Manifiesto:** `Doze-off/manifest` (`${{ inputs.manifest_branch }}`)
+            - **Parches:** `Doze-off/patches`
+            - **Archivo:** `${{ steps.pack.outputs.out_name }}`
+          files: |
+            ${{ steps.pack.outputs.out_file }}
+            ${{ steps.pack.outputs.sha_file }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 10. Subir logs completos si ocurre algún fallo
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: build-log
-          path: /home/runner/build.log
+          name: gsi-build-logs-${{ github.run_number }}
+          path: |
+            /tmp/sync.log
+            /tmp/patches.log
+            /tmp/patch-failures.log
+            /tmp/build.log
           if-no-files-found: ignore
-
-      - name: Compress system.img
-        if: success()
-        working-directory: /home/runner/infinity
-        run: |
-          SYS_IMG=$(find out/target/product -maxdepth 2 -name "system.img" | head -n 1)
-          if [ -z "$SYS_IMG" ]; then
-            echo "No se encontró system.img"
-            exit 1
-          fi
-          echo "Imagen encontrada: $SYS_IMG"
-          ls -lh "$SYS_IMG"
-          mkdir -p "$HOME/output"
-          xz -T0 -6 -c "$SYS_IMG" > "$HOME/output/ProjectInfinityX-arm64-ab-vanilla.img.xz"
-          ls -lh "$HOME/output/"
-
-      - name: Upload GSI Artifact
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ProjectInfinityX-GSI-arm64-ab-vanilla
-          path: /home/runner/output/ProjectInfinityX-arm64-ab-vanilla.img.xz
-          retention-days: 7
