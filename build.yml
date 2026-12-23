@@ -1,0 +1,205 @@
+name: Build Vanilla GSI (Doze-off + Kernel 4.x)
+
+on:
+  workflow_dispatch:
+    inputs:
+      manifest_branch:
+        description: 'Tag o rama de Doze-off/manifest'
+        required: true
+        default: '2025-07-12'
+        type: string
+      lunch_target:
+        description: 'Target de lunch (auto = detecta Vanilla ARM64 A/B)'
+        required: true
+        default: 'auto'
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  WORK_DIR: /mnt/rom
+  SWAP_SIZE: 16G
+  DEBIAN_FRONTEND: noninteractive
+
+jobs:
+  build:
+    name: Build GSI Vanilla ARM64 A/B
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    steps:
+      - name: 1. Liberar disco y configurar Swap (16 GB)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== Espacio inicial ==="
+          df -h
+
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile
+
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache \
+            /usr/share/swift \
+            /usr/local/.ghcup || true
+
+          sudo docker system prune -af --volumes || true
+
+          sudo mkdir -p "${WORK_DIR}"
+          sudo chown -R "$USER:$USER" "${WORK_DIR}"
+
+          sudo fallocate -l "${SWAP_SIZE}" /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+
+          echo "=== Espacio y memoria tras limpieza ==="
+          df -h
+          free -h
+
+      - name: 2. Instalar dependencias de compilación y repo
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+            git git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev \
+            lib32z1-dev libelf-dev liblz4-tool libncurses-dev libncurses5 \
+            libncurses5-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils \
+            lzop pngcrush rsync schedtool squashfs-tools xsltproc zip \
+            zlib1g-dev python3 python3-mako python-is-python3 xz-utils ca-certificates
+
+          git lfs install
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod +x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+          git config --global user.name "Nexun"
+          git config --global user.email "nexun@users.noreply.github.com"
+          git config --global color.ui false
+
+      - name: 3. Sincronizar manifiesto Doze-off (Shallow)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${WORK_DIR}"
+          BRANCH="${{ inputs.manifest_branch }}"
+
+          if git ls-remote --tags https://github.com/Doze-off/manifest.git "refs/tags/${BRANCH}" | grep -q "${BRANCH}"; then
+            REF="refs/tags/${BRANCH}"
+          else
+            REF="${BRANCH}"
+          fi
+
+          echo "=== Inicializando manifiesto en: ${REF} ==="
+          repo init -u https://github.com/Doze-off/manifest.git -b "${REF}" --depth=1 --git-lfs
+          repo sync -c -j"$(nproc --all)" --force-sync --no-clone-bundle --no-tags --optimized-fetch --prune
+
+      - name: 4. Clonar y aplicar Doze-off/patches (Kernel 4.x)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${WORK_DIR}"
+          git clone --depth=1 https://github.com/Doze-off/patches.git patches
+
+          if [ -f patches/apply-patches.sh ]; then
+            echo "=== Ejecutando patches/apply-patches.sh ==="
+            bash patches/apply-patches.sh . || echo "::warning::apply-patches.sh terminó con advertencias o algún parche ya estaba aplicado."
+          else
+            echo "=== Aplicando archivos .patch manualmente ==="
+            while IFS= read -r pdir; do
+              target="${pdir#patches/}"
+              if [ -d "${target}" ]; then
+                echo "--- Repo: ${target} ---"
+                for patch_file in "${WORK_DIR}/${pdir}"/*.patch; do
+                  [ -f "${patch_file}" ] || continue
+                  echo " -> $(basename "${patch_file}")"
+                  git -C "${target}" am --3way --ignore-whitespace "${patch_file}" || {
+                    git -C "${target}" am --abort || true
+                    if git -C "${target}" apply --check "${patch_file}" 2>/dev/null; then
+                      git -C "${target}" apply "${patch_file}"
+                    else
+                      echo "::warning::Parche omitido (conflicto o ya aplicado): $(basename "${patch_file}")"
+                    fi
+                  }
+                done
+              else
+                echo "::warning::Directorio destino no encontrado: ${target}"
+              fi
+            done < <(find patches -type f -name "*.patch" -printf "%h\n" | sort -u)
+          fi
+
+      - name: 5. Eliminar .repo y parches temporales
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "${WORK_DIR}/.repo" "${WORK_DIR}/patches"
+          echo "=== Espacio libre antes de compilar ==="
+          df -h "${WORK_DIR}"
+
+      - name: 6. Compilar systemimage (Vanilla ARM64 A/B)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${WORK_DIR}"
+
+          set +u
+          source build/envsetup.sh
+          set -u
+
+          INPUT_TARGET="${{ inputs.lunch_target }}"
+          if [ "${INPUT_TARGET}" = "auto" ]; then
+            DETECTED="$(lunch </dev/null 2>&1 | grep -oE '[a-zA-Z0-9_]*treble_arm64_bvN-userdebug' | head -n1 || true)"
+            TARGET="${DETECTED:-treble_arm64_bvN-userdebug}"
+          else
+            TARGET="${INPUT_TARGET}"
+          fi
+
+          echo "=== Compilando target: ${TARGET} ==="
+          set +u
+          lunch "${TARGET}"
+          set -u
+
+          make systemimage -j"$(nproc --all)"
+
+      - name: 7. Comprimir system.img
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMG_PATH="$(find "${WORK_DIR}/out/target/product" -maxdepth 2 -type f -name "system.img" | head -n1 || true)"
+          if [ -z "${IMG_PATH}" ]; then
+            echo "::error::No se encontró system.img en out/target/product/"
+            exit 1
+          fi
+
+          OUT_NAME="GSI-A21s-Vanilla-k4x-${{ inputs.manifest_branch }}.img.xz"
+          OUT_FILE="${WORK_DIR}/${OUT_NAME}"
+
+          echo "Imagen encontrada: ${IMG_PATH}"
+          ls -lh "${IMG_PATH}"
+          xz -T0 -6 --memlimit-compress=4GiB -c "${IMG_PATH}" > "${OUT_FILE}"
+          ls -lh "${OUT_FILE}"
+
+          echo "out_file=${OUT_FILE}" >> "$GITHUB_OUTPUT"
+          echo "out_name=${OUT_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: 8. Publicar en GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "gsi-vanilla-${{ inputs.manifest_branch }}-${{ github.run_number }}"
+          name: "GSI Vanilla Kernel 4.x (${{ inputs.manifest_branch }} #${{ github.run_number }})"
+          body: |
+            Compilación automática de GSI **Vanilla ARM64 A/B** para Galaxy A21s (`a21s` / Exynos 850).
+            - **Manifiesto:** `Doze-off/manifest` (`${{ inputs.manifest_branch }}`)
+            - **Parches:** `Doze-off/patches`
+            - **Archivo:** `${{ steps.pack.outputs.out_name }}`
+          files: "${{ steps.pack.outputs.out_file }}"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
