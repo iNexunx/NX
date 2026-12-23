@@ -174,15 +174,15 @@ jobs:
           set -euo pipefail
           cd "${WORK_DIR}"
 
-          echo "=== Verificando final de vendor/infinity/vendorsetup.sh ==="
-          tail -n 30 vendor/infinity/vendorsetup.sh 2>/dev/null || true
+          echo "=== Corrigiendo bloqueo infinito de /dev/urandom en vendor/infinity/build/envsetup.sh ==="
+          if [ -f vendor/infinity/build/envsetup.sh ]; then
+            sed -i 's|cat /dev/urandom | tr -dc a-z0-9 | fold -w 4 | head -n 1|openssl rand -hex 2|g' vendor/infinity/build/envsetup.sh
+          fi
 
-          echo "=== Cargando build/envsetup.sh (con traza) ==="
+          echo "=== Cargando build/envsetup.sh ==="
           export USE_CCACHE=0
           set +eu
-          set -x
           source build/envsetup.sh </dev/null
-          set +x
           set -u
 
           # Anular el ccache de 40 GB que activa vendor/infinity/vendorsetup.sh
