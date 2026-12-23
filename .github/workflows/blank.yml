@@ -1,4 +1,4 @@
-name: Build Vanilla GSI (Free Runner Optimized)
+name: Build Vanilla GSI (Doze-off + Kernel 4.x)
 
 on:
   workflow_dispatch:
@@ -91,7 +91,7 @@ jobs:
           git config --global color.ui false
           git config --global core.longpaths true
 
-      - name: 4. Sincronizar Project Infinity X + Doze-off (Shallow & Mínimo)
+      - name: 4. Sincronizar Project Infinity X + Doze-off manifest (fix snippets)
         shell: bash
         run: |
           set -euo pipefail
@@ -110,24 +110,29 @@ jobs:
 
           echo "=== 2. Clonando Doze-off/manifest (${MANIFEST_BRANCH}) ===" | tee -a "${SYNC_LOG}"
           rm -rf .repo/local_manifests /tmp/doze-manifest
-          mkdir -p .repo/local_manifests
-
           if ! git clone --depth=1 --branch "${MANIFEST_BRANCH}" https://github.com/Doze-off/manifest.git /tmp/doze-manifest 2>&1 | tee -a "${SYNC_LOG}"; then
             git clone https://github.com/Doze-off/manifest.git /tmp/doze-manifest 2>&1 | tee -a "${SYNC_LOG}"
             git -C /tmp/doze-manifest checkout "${MANIFEST_BRANCH}" 2>&1 | tee -a "${SYNC_LOG}"
           fi
 
-          # Copiar los XML de Doze-off
-          cp -rf /tmp/doze-manifest/*.xml .repo/local_manifests/ 2>/dev/null || true
-          find /tmp/doze-manifest -maxdepth 2 -type f -name "*.xml" -exec cp -f {} .repo/local_manifests/ \;
+          # Copiar default.xml (y snippets si el repo los incluye) dentro de .repo/manifests/
+          # para que <include name="snippets/remove.xml" /> se resuelva correctamente.
+          if [ -f /tmp/doze-manifest/default.xml ]; then
+            cp -f /tmp/doze-manifest/default.xml .repo/manifests/default.xml
+          fi
+          if [ -d /tmp/doze-manifest/snippets ]; then
+            mkdir -p .repo/manifests/snippets
+            cp -rf /tmp/doze-manifest/snippets/* .repo/manifests/snippets/
+          fi
           rm -rf /tmp/doze-manifest
 
-          echo "=== Archivos en .repo/local_manifests ===" | tee -a "${SYNC_LOG}"
-          ls -la .repo/local_manifests/ | tee -a "${SYNC_LOG}"
+          echo "=== Verificando .repo/manifests/ y snippets/ ===" | tee -a "${SYNC_LOG}"
+          ls -la .repo/manifests/ | tee -a "${SYNC_LOG}"
+          ls -la .repo/manifests/snippets/ 2>/dev/null | tee -a "${SYNC_LOG}" || true
 
           echo "=== 3. Ejecutando repo sync ===" | tee -a "${SYNC_LOG}"
           if ! repo sync -c -j"$(nproc --all)" --force-sync --no-clone-bundle --no-tags --optimized-fetch --prune 2>&1 | tee -a "${SYNC_LOG}"; then
-            echo "::warning::Reintentando repo sync con -j2 para ahorrar espacio/conexiones..."
+            echo "::warning::Reintentando repo sync con -j2 para ahorrar espacio y conexiones..."
             repo sync -c -j2 --force-sync --no-clone-bundle --no-tags --fail-fast 2>&1 | tee -a "${SYNC_LOG}"
           fi
 
@@ -145,7 +150,7 @@ jobs:
           if [ -f patches/apply-patches.sh ]; then
             echo "=== Ejecutando patches/apply-patches.sh ===" | tee -a "${PATCH_LOG}"
             bash patches/apply-patches.sh . 2>&1 | tee -a "${PATCH_LOG}" || \
-              echo "::warning::apply-patches.sh terminó con advertencias."
+              echo "::warning::apply-patches.sh terminó con advertencias o algún parche ya estaba aplicado."
           else
             while IFS= read -r pdir; do
               target="${pdir#patches/}"
@@ -155,7 +160,11 @@ jobs:
                   [ -f "${patch_file}" ] || continue
                   if ! git -C "${target}" am --3way --ignore-whitespace "${patch_file}" 2>&1 | tee -a "${PATCH_LOG}"; then
                     git -C "${target}" am --abort || true
-                    git -C "${target}" apply "${patch_file}" 2>&1 | tee -a "${PATCH_LOG}" || true
+                    if git -C "${target}" apply --check "${patch_file}" 2>/dev/null; then
+                      git -C "${target}" apply "${patch_file}" 2>&1 | tee -a "${PATCH_LOG}"
+                    else
+                      echo "::warning::Parche omitido: $(basename "${patch_file}")"
+                    fi
                   fi
                 done
               fi
@@ -167,7 +176,6 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf "${WORK_DIR}/.repo" "${WORK_DIR}/patches"
-          # Eliminar prebuilts de clang antiguos o de arquitecturas que no se usan en ARM64
           rm -rf "${WORK_DIR}/prebuilts/clang/host/linux-x86/clang-r510928" 2>/dev/null || true
           echo "=== Espacio libre antes de compilar ==="
           df -h "${WORK_DIR}"
@@ -197,7 +205,7 @@ jobs:
 
           BUILD_LOG="/tmp/build.log"
           if ! make systemimage -j"$(nproc --all)" 2>&1 | tee "${BUILD_LOG}"; then
-            echo "::warning::Reintentando compilación con -j2..."
+            echo "::warning::Compilación paralela falló (posible OOM). Reintentando con -j2..."
             make systemimage -j2 2>&1 | tee -a "${BUILD_LOG}"
           fi
 
@@ -232,8 +240,9 @@ jobs:
           body: |
             Compilación automática de GSI **Vanilla ARM64 A/B** para Galaxy A21s (`a21s` / Exynos 850).
             - **ROM base:** `ProjectInfinity-X/manifest` (`${{ inputs.rom_branch }}`)
-            - **Local manifest:** `Doze-off/manifest` (`${{ inputs.manifest_branch }}`)
+            - **Manifiesto:** `Doze-off/manifest` (`${{ inputs.manifest_branch }}`)
             - **Parches:** `Doze-off/patches`
+            - **Archivo:** `${{ steps.pack.outputs.out_name }}`
           files: |
             ${{ steps.pack.outputs.out_file }}
             ${{ steps.pack.outputs.sha_file }}
