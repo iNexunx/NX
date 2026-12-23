@@ -17,7 +17,6 @@ env:
   MANIFEST_TAG: "2025-07-12"
   PATCHES_REPO: "https://github.com/Doze-off/patches.git"
   LUNCH_TARGET: "infinity_treble_arm64_bvN-ap4a-userdebug" # Ajusta si tu target exacto varía
-  OUT_DIR_COMMON_BASE: ""
 
 jobs:
   build:
@@ -51,7 +50,7 @@ jobs:
           sudo swapon /swapfile
           free -h
 
-      - name: Install Build Dependencies
+      - name: Install Build Dependencies & Official Repo Tool
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -60,19 +59,24 @@ jobs:
             lib32z1-dev libelf-dev liblz4-tool libncurses5 libncurses5-dev \
             libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync \
             schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 \
-            repo aria2 xz-utils
+            aria2 xz-utils
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/.local/bin/repo"
+          chmod a+x "$HOME/.local/bin/repo"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Configure Git & Repo
+      - name: Configure Git & Workspace
         run: |
           git config --global user.name "Nexun"
           git config --global user.email "nexun@users.noreply.github.com"
           git config --global color.ui false
+          git lfs install
           mkdir -p "$HOME/infinity"
 
       - name: Sync Source Tree (Shallow)
         working-directory: /home/runner/infinity
         run: |
-          repo init -u "$MANIFEST_REPO" -b "$MANIFEST_TAG" --depth=1 --git-lfs
+          repo init -u "$MANIFEST_REPO" -b "$MANIFEST_TAG" --depth=1 --no-clone-bundle
           repo sync -c -j$(nproc --all) --force-sync --no-clone-bundle --no-tags --optimized-fetch --prune
           echo "=== Limpiando caché innecesaria de .repo ==="
           rm -rf .repo/project-objects
@@ -86,12 +90,14 @@ jobs:
           if [ -f patches/apply-patches.sh ]; then
             chmod +x patches/apply-patches.sh
             bash patches/apply-patches.sh . 2>&1 | tee "$HOME/patch-report.log" || true
+          else
+            echo "No se encontró patches/apply-patches.sh" | tee "$HOME/patch-report.log"
           fi
           grep -E "FALHA|FAIL|ERROR|error:" "$HOME/patch-report.log" > "$HOME/patch-failures.log" || true
           echo "=== Resumen de parches fallidos ==="
           cat "$HOME/patch-failures.log" || echo "Ninguno"
 
-      - name: Upload Patch Failures Log
+      - name: Upload Patch Logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -112,6 +118,14 @@ jobs:
           lunch "$LUNCH_TARGET"
           df -h
           mka systemimage -j$(nproc --all) 2>&1 | tee "$HOME/build.log"
+
+      - name: Upload Build Log on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: /home/runner/build.log
+          if-no-files-found: ignore
 
       - name: Compress system.img
         if: success()
