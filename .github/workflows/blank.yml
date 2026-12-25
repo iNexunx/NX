@@ -174,13 +174,30 @@ jobs:
           set -euo pipefail
           cd "${WORK_DIR}"
 
-          echo "=== Neutralizando generate_host_overrides y /dev/urandom en vendor/infinity/build/envsetup.sh ==="
-          if [ -f vendor/infinity/build/envsetup.sh ]; then
-            sed -i -E 's#cat[[:space:]]+/dev/urandom[^;)]*head[[:space:]]+-n[[:space:]]*1#openssl rand -hex 2#g' vendor/infinity/build/envsetup.sh
-            sed -i -E 's#^([[:space:]]*)generate_host_overrides([[:space:]]*)$#\1# generate_host_overrides\2#g' vendor/infinity/build/envsetup.sh
-            echo "--- Verificando que no quede /dev/urandom activo ---"
-            grep -nE "urandom|generate_host_overrides" vendor/infinity/build/envsetup.sh || true
-          fi
+          echo "=== Neutralizando generate_host_overrides y /dev/urandom con Python ==="
+          python3 - <<'PY'
+          import pathlib, re
+
+          p = pathlib.Path("vendor/infinity/build/envsetup.sh")
+          if p.exists():
+              text = p.read_text(encoding="utf-8", errors="replace")
+              text = re.sub(
+                  r"cat\s+/dev/urandom[^\n;)]*head\s+-n\s*1",
+                  "openssl rand -hex 2",
+                  text,
+              )
+              text = re.sub(
+                  r"(?m)^([ \t]*)generate_host_overrides([ \t]*)$",
+                  r"\1# generate_host_overrides\2",
+                  text,
+              )
+              p.write_text(text, encoding="utf-8")
+              print("vendor/infinity/build/envsetup.sh parcheado OK")
+          else:
+              print("vendor/infinity/build/envsetup.sh no encontrado")
+          PY
+
+          grep -nE "urandom|generate_host_overrides" vendor/infinity/build/envsetup.sh 2>/dev/null || true
 
           export BUILD_USERNAME="android-build"
           export BUILD_HOSTNAME="infinity-build"
