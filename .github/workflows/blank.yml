@@ -91,7 +91,7 @@ jobs:
           git config --global color.ui false
           git config --global core.longpaths true
 
-      - name: 4. Sincronizar Project Infinity X + Doze-off manifest (fix snippets)
+      - name: 4. Sincronizar Project Infinity X + Doze-off manifest (fix repos faltantes)
         shell: bash
         run: |
           set -euo pipefail
@@ -124,14 +124,27 @@ jobs:
           fi
           rm -rf /tmp/doze-manifest
 
-          echo "=== Verificando .repo/manifests/ y snippets/ ===" | tee -a "${SYNC_LOG}"
-          ls -la .repo/manifests/ | tee -a "${SYNC_LOG}"
-          ls -la .repo/manifests/snippets/ 2>/dev/null | tee -a "${SYNC_LOG}" || true
-
           echo "=== 3. Ejecutando repo sync ===" | tee -a "${SYNC_LOG}"
           if ! repo sync -c -j"$(nproc --all)" --force-sync --no-clone-bundle --no-tags --optimized-fetch --prune 2>&1 | tee -a "${SYNC_LOG}"; then
             echo "::warning::Reintentando repo sync con -j2..."
             repo sync -c -j2 --force-sync --no-clone-bundle --no-tags --fail-fast 2>&1 | tee -a "${SYNC_LOG}"
+          fi
+
+          echo "=== 4. Garantizando kernel/configs y device/phh/treble ===" | tee -a "${SYNC_LOG}"
+          if [ ! -d "${WORK_DIR}/kernel/configs" ]; then
+            echo "Clonando kernel/configs (faltante en sync)..." | tee -a "${SYNC_LOG}"
+            mkdir -p "${WORK_DIR}/kernel"
+            git clone --depth=1 -b android-15.0.0_r1 https://android.googlesource.com/kernel/configs "${WORK_DIR}/kernel/configs" 2>&1 | tee -a "${SYNC_LOG}"
+          else
+            echo "OK: kernel/configs ya existe" | tee -a "${SYNC_LOG}"
+          fi
+
+          if [ ! -d "${WORK_DIR}/device/phh/treble" ]; then
+            echo "Clonando device/phh/treble (faltante en sync)..." | tee -a "${SYNC_LOG}"
+            mkdir -p "${WORK_DIR}/device/phh"
+            git clone --depth=1 -b android-15.0 https://github.com/TrebleDroid/device_phh_treble.git "${WORK_DIR}/device/phh/treble" 2>&1 | tee -a "${SYNC_LOG}"
+          else
+            echo "OK: device/phh/treble ya existe" | tee -a "${SYNC_LOG}"
           fi
 
       - name: 5. Clonar y aplicar Doze-off/patches (Kernel 4.x)
@@ -197,8 +210,6 @@ jobs:
               print("vendor/infinity/build/envsetup.sh no encontrado")
           PY
 
-          grep -nE "urandom|generate_host_overrides" vendor/infinity/build/envsetup.sh 2>/dev/null || true
-
           echo "=== Eliminando symlinks rotos de Android.bp / Android.mk (fix bootstrap blueprint) ==="
           find "${WORK_DIR}" -path "${WORK_DIR}/out" -prune -o \( -name "Android.bp" -o -name "Android.mk" \) -xtype l -exec rm -fv {} +
 
@@ -238,7 +249,12 @@ jobs:
           echo "=== Ejecutando lunch ${TARGET} ==="
           set +u
           lunch "${TARGET}"
+          LUNCH_RC=$?
           set -u
+          if [ "${LUNCH_RC}" -ne 0 ]; then
+            echo "::error::lunch ${TARGET} falló (exit ${LUNCH_RC}). Abortando para no compilar aosp_arm64-eng por error."
+            exit 1
+          fi
 
           echo "=== Espacio antes de make systemimage ==="
           df -h "${WORK_DIR}"
