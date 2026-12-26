@@ -200,7 +200,7 @@ jobs:
           grep -nE "urandom|generate_host_overrides" vendor/infinity/build/envsetup.sh 2>/dev/null || true
 
           echo "=== Eliminando symlinks rotos de Android.bp / Android.mk (fix bootstrap blueprint) ==="
-          find "${WORK_DIR}" -path "${WORK_DIR}/out" -prune -o \( -name "Android.bp" -o -name "Android.mk" \) -xtype l -print -delete || true
+          find "${WORK_DIR}" -path "${WORK_DIR}/out" -prune -o \( -name "Android.bp" -o -name "Android.mk" \) -xtype l -exec rm -fv {} +
 
           export BUILD_USERNAME="android-build"
           export BUILD_HOSTNAME="infinity-build"
@@ -221,9 +221,16 @@ jobs:
 
           INPUT_TARGET="${{ inputs.lunch_target }}"
           if [ "${INPUT_TARGET}" = "auto" ]; then
-            echo "=== Buscando target Vanilla ARM64 A/B ==="
-            DETECTED="$(printf '1\n' | lunch 2>&1 | grep -oE '[a-zA-Z0-9_]*treble_arm64_bvN(-[a-zA-Z0-9_]+)?-userdebug' | head -n1 || true)"
-            TARGET="${DETECTED:-treble_arm64_bvN-userdebug}"
+            echo "=== Buscando Makefiles de Treble/GSI disponibles ==="
+            find device vendor -maxdepth 4 -type f \( -name "*arm64*bvN*.mk" -o -name "*treble_arm64*.mk" -o -name "*gsi_arm64*.mk" \) 2>/dev/null | sort || true
+
+            DETECTED="$(find device vendor -maxdepth 4 -type f -name "*arm64*bvN*.mk" 2>/dev/null | sed 's#.*/##; s#\.mk$##' | head -n1 || true)"
+            if [ -n "${DETECTED}" ]; then
+              TARGET="${DETECTED}-userdebug"
+            else
+              DETECTED="$(printf '1\n' | lunch 2>&1 | grep -oE '[a-zA-Z0-9_]*treble_arm64_bvN(-[a-zA-Z0-9_]+)?-userdebug' | head -n1 || true)"
+              TARGET="${DETECTED:-treble_arm64_bvN-userdebug}"
+            fi
           else
             TARGET="${INPUT_TARGET}"
           fi
