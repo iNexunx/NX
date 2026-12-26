@@ -199,6 +199,9 @@ jobs:
 
           grep -nE "urandom|generate_host_overrides" vendor/infinity/build/envsetup.sh 2>/dev/null || true
 
+          echo "=== Eliminando symlinks rotos de Android.bp / Android.mk (fix bootstrap blueprint) ==="
+          find "${WORK_DIR}" -path "${WORK_DIR}/out" -prune -o \( -name "Android.bp" -o -name "Android.mk" \) -xtype l -print -delete || true
+
           export BUILD_USERNAME="android-build"
           export BUILD_HOSTNAME="infinity-build"
           export USE_CCACHE=0
