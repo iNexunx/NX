@@ -147,6 +147,12 @@ jobs:
             echo "OK: device/phh/treble ya existe" | tee -a "${SYNC_LOG}"
           fi
 
+          echo "=== 5. Generando targets Treble (treble_arm64_bvN.mk) ===" | tee -a "${SYNC_LOG}"
+          if [ -f "${WORK_DIR}/device/phh/treble/generate.sh" ]; then
+            (cd "${WORK_DIR}/device/phh/treble" && bash generate.sh) 2>&1 | tee -a "${SYNC_LOG}" || true
+          fi
+          ls -la "${WORK_DIR}/device/phh/treble/"*bvN*.mk 2>/dev/null | tee -a "${SYNC_LOG}" || true
+
       - name: 5. Clonar y aplicar Doze-off/patches (Kernel 4.x)
         shell: bash
         run: |
